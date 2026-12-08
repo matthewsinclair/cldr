@@ -1,19 +1,40 @@
 name: Build
 
 on:
+  # A RELEASE TAG AND ON DEMAND ONLY (devbin#I811bd27). No branch push and no
+  # pull request starts a run. The tag filter is the release tag, v{version},
+  # with {version} as *. A cut starts its candidate's run itself, by
+  # workflow_dispatch on candidate/<tag>, through the code of `bin/devbin ci`,
+  # and reads that run before anything is tagged.
   push:
-    # candidate/<tag> is the release core's candidate push, whose CI a cut reads before it tags
-    branches: [main, "candidate/**"]
-    tags: ["v*"]
-  pull_request:
+    tags: ['v*']
+  # ON DEMAND: `bin/devbin ci --ref <ref>`, with --macos for the macOS leg.
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Run the macOS leg (devbin#Ie737547 keeps it off a cut's candidate)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# SUPERSEDED RUNS ARE CANCELLED (devbin#0108).
+#
+# THE EVENT IS PART OF THE KEY, which is not decoration: a tag's push and a
+# workflow_dispatch on that tag share a ref, so a group keyed on the ref alone
+# would let a dispatch cancel the tag's run, or the tag's push cancel an
+# on-demand macOS run after its ten-times minutes had already been spent. A
+# newer dispatch on one ref cancels the run an older one started, so a second
+# `bin/devbin ci` on a branch replaces the first. A candidate carries its own
+# ref, so a release's run is never cancelled by a dispatch on main.
+#
+# WHAT THIS ADDS is narrower than it reads: GitHub already replaces a PENDING
+# run in the same group. `cancel-in-progress` adds the one that is RUNNING,
+# which is where the minutes actually are.
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -22,8 +43,13 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      # MACOS ONLY WHEN ASKED (devbin#I811bd27): macos-15 runs on a dispatch
+      # with macos true, and every other run is Ubuntu alone. The matrix reads
+      # the input, because a job-level `if:` would skip the Ubuntu entry too.
+      # The release's macOS asset is built, signed and notarised on rhadamanth
+      # by post-cut, so this entry is a check, never the asset.
       matrix:
-        runner: [macos-15, ubuntu-24.04]
+        runner: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.macos == true) && '["macos-15","ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
