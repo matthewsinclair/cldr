@@ -5,7 +5,7 @@
   },
   "created": "2026-11-04T04:52:27.349Z",
   "intent_dir": "intent",
-  "intent_version": "3.7.2",
+  "intent_version": "3.8.0",
   "languages": [
     "rust",
     "shell"
