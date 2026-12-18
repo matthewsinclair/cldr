@@ -2,27 +2,19 @@
 
 # Cldr
 
-This project is built with Intent -- run `intent --version` for the version it is running. The primary config file for AI coding agents is `AGENTS.md`, beside this file, and the `@AGENTS.md` line at the top of this file loads it. `CLAUDE.md` is a Claude Code-specific overlay that adds directives beyond the tool-agnostic contract.
+This file adds Claude Code directives to `AGENTS.md`, which the `@AGENTS.md` line above loads.
 
 ## Required on every session
 
-Run `/in-session` immediately after session start and after every `/compact` or context reset. It reads the project's declared languages and loads the right skills (`/in-essentials` plus language-specific). Rationale: `intent/docs/working-with-llms.md#skills-and-in-session-auto-load` in Intent's repository.
+Run `/in-session` immediately after session start and after every `/compact` or context reset. It reads the project's declared languages and loads the right skills (`/in-essentials` plus language-specific).
 
 ## Finding code
 
-To find where a symbol is defined or where a name is used, ask Intent's index before grep: load `mcp__intent__intent_search` through ToolSearch, then call it with `kind` set to `def` and the name as `query`, or with `context` set to the name. Fall back to grep only when its answer says the index is not complete for the paths involved. The index knows a file's language only by its extension, so a script without one has no symbols whatever it is written in, and it names symbols only in the languages the project declares and this build can parse (`intent index status` shows each declared language's grammar); a def, outline or context answer that could reach such files says it is not complete and names the language under `unindexed`.
-
-## Persistent memory
-
-Claude Code persists cross-session memories under its config dir, at `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/<project-dir>/memory/`. Notes about user preferences, design decisions not derivable from code, and project context live there. See Claude Code's memory docs for management.
+The "Finding code" section of AGENTS.md is the rule. In Claude Code, use the MCP tool `mcp__intent__intent_search` in place of the CLI. Where the project has no `intent` server, use the CLI. Set `lang` to the language of the code: `lang` and `path` narrow what the answer must cover, and `complete` is judged for that reach alone. When the answer says `complete: false`, grep the files that it lists, and trust the index for every other file. It lists them under `index.unindexed[].paths`, under `index.stale`, and under `index.skipped[].paths`. For a file with parse errors, `index.unindexed[].error_lines` names the lines to read: the index holds each symbol outside them.
 
 ## Session hooks
 
-`intent claude upgrade --apply` writes `.claude/settings.json`, which wires the `SessionStart`, `UserPromptSubmit` and `Stop` hooks through `intent claude hook <name>`; `intent claude upgrade --help` says how to decline it or keep your own. Architecture: `intent/docs/working-with-llms.md#session-hook-architecture` in Intent's repository.
-
-## Rules of the road
-
-The cross-language principles, Highlander, PFIC, Thin Coordinator and No Silent Errors, are indexed under "Rules of the Road" in `AGENTS.md`, which the `@AGENTS.md` line at the top of this file loads into every Claude Code session. Read any of them with `intent claude rules show <id>` (`intent claude rules list` to enumerate, `--lang <lang>` to filter).
+`intent claude upgrade --apply` writes `.claude/settings.json`, whose hooks run `intent claude hook <name>`. `intent claude upgrade --help` says how to decline them.
 
 ## Project-specific
 
