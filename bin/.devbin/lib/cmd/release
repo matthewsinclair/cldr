@@ -2503,6 +2503,23 @@ cut_fail() {
   exit 1
 }
 
+# cut_head_moved <base> [<remedy>]: the refusal, on stdout, when HEAD is not
+# <base>, the commit this cut opened on, and nothing when it is (issue
+# I19cf57e). A commit that lands in this checkout while a cut runs moves HEAD.
+# Then the seal names the old commit, the confirm step asks about the old
+# commit, and the commit step commits on the new one. So while the tag is
+# absent, the cut reads HEAD again at the resolve, at the end of pre-flight,
+# after the confirm step and before git commit. A read that finds another
+# commit stops the cut and names the two commits. <remedy> replaces the usual
+# remedy, which is to let the commit land and then run the cut again.
+cut_head_moved() {
+  local head
+  head="$(git_head_sha "$PROJECT_ROOT" full)"
+  [ "$head" != "$1" ] || return 0
+  printf 'HEAD is %s, not %s, the commit this cut opened on: a commit landed in this checkout while the cut ran. %s\n' \
+    "${head:0:12}" "${1:0:12}" "${2:-Let it land, then run the cut again}"
+}
+
 # cut_outward -- what this run has done that is not local and reversible, as a
 # sentence: EVERY such act, in order, or that there was none. Every act, not
 # the last: a run that pushed to two remotes and then failed must name both.
@@ -2910,8 +2927,8 @@ cut_run() {
   # run and never exported: one inherited from outside, or assigned in front
   # of a call, would reach every gate as an environment variable.
   unset RELEASE_GATES_WHY
-  release_one_repository release
-  cfg_validate || die "release: $(config_shown) does not validate (above)"
+  # The repository, the config and release.unread are read in the cut) arm,
+  # before the RELEASE gate opens (issue I19cf57e).
   select_notes
   # Each read with its status, as every read below is (issue 0304): a cut runs
   # with errexit off, so a read that fails unchecked would go on empty.
@@ -2934,10 +2951,9 @@ cut_run() {
   # a step runs is: empty would skip the gates in silence.
   gates="$(cfg_release_list gates)" || die "release: cannot read release.gates"
   gates_list "$gates"
-  # THE ONE READ OF release.unread IN A CUT (issue 0355), with its status, as
-  # the gates are read: every read of the tree below, the tree rule's, the
+  # release.unread is read once, in the cut) arm, before the RELEASE gate
+  # opens (issue I19cf57e): every read of the tree below, the tree rule's, the
   # commit's, the gates' and their seal's, leaves its paths out and names them.
-  release_unread_load || die "release: cannot read release.unread"
   # THE ONE READ OF release.preflight IN A CUT (issue 0327), with its status, as
   # the gates are read: empty would pass over the project's own refusals in
   # silence. Pre-flight runs what it reads here.
@@ -2984,6 +3000,32 @@ cut_run() {
   fi
   commit="${rc_line%%$'\t'*}"
   source="${rc_line#*$'\t'}"
+  # THE ONE BASE (issue I19cf57e): the commit this cut opened on. A cut's base
+  # is the RELEASE gate's open read, which its seal names. A dry run has no
+  # gate, so its base is the resolve's own read of HEAD. While the tag is
+  # absent, HEAD stays at the base until the commit step commits on it
+  # (cut_head_moved). Git's index lock is refused here too, before anything is
+  # read or written: a commit in flight holds it, and so does a git status that
+  # refreshes the index. Past the tag, nothing is stamped or committed.
+  local cut_base="" head_why="" ilock=""
+  if [ "$source" = HEAD ]; then
+    if [ "$dry_run" = 1 ]; then
+      cut_base="$commit"
+    else
+      # NO ARM REACHES IT: note_invocation reads a line for every gate, and
+      # `unknown` at worst. Kept so that a gate with no open read stops the cut.
+      [ -n "${DEVBIN_RUN_COMMIT_OPEN:-}" ] ||
+        cut_fail resolve "devbin defect: the RELEASE gate read no commit at its open"
+      cut_base="${DEVBIN_RUN_COMMIT_OPEN%% *}"
+    fi
+    # Through _git_path (lib/helpers), which asks git where the lock is: in a
+    # linked worktree, or under GIT_DIR, the index is not .git/index.
+    if ilock="$(_git_path "$PROJECT_ROOT" index.lock)"; then
+      cut_fail resolve "git's index is locked: $ilock. A git command holds the lock, eg a commit in flight, or a git status that refreshes the index. Run the cut again in a moment. If a commit is in flight, let it land first. If no git process runs, the lock is stale: remove it"
+    fi
+    head_why="$(cut_head_moved "$cut_base")"
+    [ -z "$head_why" ] || cut_fail resolve "$head_why"
+  fi
   # THE HEADER NAMES THE COMMAND THAT RELEASES FOR REAL (0181): a cut that
   # stops is resumed with it, and after a dry run it is the cut. "resume with"
   # after a dry run that had passed read as though a cut had stopped.
@@ -3546,6 +3588,12 @@ cut_run() {
   elif [ "${#pl[@]}" -gt 0 ]; then
     pf_said="; release.preflight not run: $tag exists, so nothing is stamped or committed"
   fi
+  # HEAD READ AGAIN AS PRE-FLIGHT ENDS (issue I19cf57e), after every read
+  # above: a commit that landed while pre-flight read is one more refusal.
+  if [ "$source" = HEAD ]; then
+    head_why="$(cut_head_moved "$cut_base")"
+    [ -z "$head_why" ] || refusals+=("$head_why")
+  fi
 
   if [ "${#refusals[@]}" -gt 0 ]; then
     cut_fail pre-flight "$(printf '%s; ' "${refusals[@]}" | sed 's/; $//')"
@@ -3646,6 +3694,13 @@ cut_run() {
   # Set by cut_confirm, read by the steps after it.
   local confirmed=no ask_next=""
   cut_confirm "the cut" "$heading" "$after_list"
+  # HEAD READ AGAIN AFTER THE CONFIRM STEP (issue I19cf57e): the confirm step
+  # asked about the base, so a commit that landed while it asked stops the cut
+  # before anything is stamped.
+  if [ "$source" = HEAD ]; then
+    head_why="$(cut_head_moved "$cut_base")"
+    [ -z "$head_why" ] || cut_fail stamp "$head_why"
+  fi
 
   # --- stamp -------------------------------------------------------
   if [ "$source" = tag ]; then
@@ -3753,6 +3808,11 @@ cut_run() {
       [ -n "$dirt" ] || cut_fail commit "${commit:0:12} does not carry the stamp, and there is nothing to commit: ${answer#*$'\t'}"
       local -a paths=()
       mapfile -t paths <<<"$dirt" || cut_fail commit "the dirty paths cannot be read into a list"
+      # HEAD READ AGAIN BEFORE git commit (issue I19cf57e), which commits on
+      # whatever HEAD is. The stamp stays in the tree, as dirt the tree rule
+      # allows, so the next run commits it on the new HEAD.
+      head_why="$(cut_head_moved "$cut_base" "Let it land, then run the cut again: the stamp stays in the tree, and the next run commits it on the new HEAD")"
+      [ -z "$head_why" ] || cut_fail commit "$head_why"
       git add -- "${paths[@]}" || cut_fail commit "git add failed (exit $?)"
       # `--only` KEEPS THE COMMIT TO THESE PATHS: pre-flight and the stamp
       # step refuse any dirt outside the owned set, staged included, but not
@@ -6282,6 +6342,18 @@ case "$verb" in
     # FAILED at its step, and a dry run predicts the cut that publishes: with
     # errexit on, an unchecked failure ended a dry run with no row, where the
     # cut went on past it.
+    #
+    # THE REPOSITORY, THE CONFIG AND release.unread ARE READ BEFORE THE GATE
+    # OPENS (issue I19cf57e), as release gates reads them before its own gate.
+    # The RELEASE gate's open read of the commit is the cut's one base, and the
+    # seal names it. So that read leaves out the paths release.unread names
+    # (issue 0355), and a peer's board write as the cut opens is no `+dirty`.
+    # The gate's close read leaves them out too. THE ONE READ OF
+    # release.unread IN A CUT: every read of the tree in cut_run leaves out
+    # the paths this load names, in a dry run as in a cut.
+    release_one_repository release
+    cfg_validate || die "release: $(config_shown) does not validate (above)"
+    release_unread_load || die "release: cannot read release.unread"
     if [ "$dry_run" = 1 ]; then
       (
         set +e

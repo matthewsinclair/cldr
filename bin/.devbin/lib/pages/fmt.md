@@ -19,6 +19,8 @@ prettier rewrites Markdown tables into its own layout, so a sweep of the whole t
 
     bin/devbin fmt md guides/setup.md
 
+`fmt md` fails, and names the path, when prettier processes no file at or below a given path, eg a file that `.gitignore` names.
+
 It runs prettier through `npx --yes` with no `--prose-wrap` flag. A command-line flag overrides a config file, so passing one would impose a prose style on every project that vendors devbin. The project's own `.prettierrc` decides.
 
 ## A missing formatter skips, loudly

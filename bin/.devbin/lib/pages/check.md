@@ -55,6 +55,17 @@ In `bin/.devbin/config.yaml`:
 
 A new option is offered whatever the languages, and is sealed only if it declares `log:` (`true`, or a suffix of its own); `grammar:` names the reader that extracts its failures, `generic` by default. `log: false` beside a `run:` of the option's own runs it unsealed; `log:` or `grammar:` with no `run:` beside it changes nothing, and `bin/devbin doctor` fails it. `platforms:` lists the platform words an option runs on, `macos` or `linux`: on any other host it is inactive here, counted on `all`'s count line and named by `help --why`, never failed. A `run:` is split into words and never given to a shell, so quotes, `$`, `;` and redirections are literal. If config replaces what `fmt <lang>` runs, `check format` refuses until `commands.check.options.format.run` says how to check it. `bin/devbin devbin` names the annotated reference config, which lists every key.
 
+A gate that CI runs can also run locally, before a push, as an option of the project's own. The block below declares one for a Rust project whose CI checks the build for Windows. The option needs the target in the local Rust toolchain. Where the target is not installed, cargo fails, and its output names the command that installs it: `rustup target add x86_64-pc-windows-gnu`. A build script that compiles C also needs a C compiler for the target. The first run on each host checks every dependency again for the target. `check windows` runs the option, and so does `all`, unless the option also declares `in_all: false`. So each host that runs `check all` needs the target.
+
+    commands:
+      check:
+        options:
+          windows:           # a new option, sealed as WINDOWS
+            summary: cargo check for the Windows target, as CI runs it
+            run: cargo check --locked --workspace --all-targets --target x86_64-pc-windows-gnu
+            grammar: cargo
+            log: true
+
 ## check vs fmt
 
 `check format` is the formatting gate, and there is no `fmt --check`. `fmt swift` and `fmt md` skip a formatter that is not installed; `check format` fails instead, because a gate that examined nothing must not pass.

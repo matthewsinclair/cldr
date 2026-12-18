@@ -327,6 +327,43 @@ cpu_count() {
   printf '%s\n' "$n"
 }
 
+# process_tree [--pids] <pid>... -- each <pid> and every process below it, by
+# parent: ps's header, then one line for each process, with its pid, its
+# parent's pid, its process group, its state, its wait channel, the time it has
+# run and its command line. With --pids, the pids alone, one on each line, with
+# no header. A process that a <pid> started in a process group of its own is
+# still below it, so a test that runs jobs with job control is held whole.
+# Returns 1, with ps's own error, when ps cannot list the processes.
+#
+# ONE HOME FOR THE PRINT OF A HANG (issue Icf3da76). devbin's own test runner
+# prints with it a file that met its time limit, and the runlog arms the
+# processes of a wait that met its deadline, before each ends them.
+process_tree() {
+  local only=no rows IFS=' '
+  if [ "${1:-}" = --pids ]; then
+    only=yes
+    shift
+  fi
+  rows="$(ps -A -ww -o pid,ppid,pgid,stat,wchan,etime,args)" || return 1
+  LC_ALL=C awk -v roots="$*" -v only="$only" '
+    BEGIN { n = split(roots, r, " "); for (i = 1; i <= n; i++) keep[r[i]] = 1 }
+    NR == 1 { head = $0; next }
+    { pid[NR] = $1; parent[NR] = $2; row[NR] = $0 }
+    END {
+      do {
+        more = 0
+        for (i = 2; i <= NR; i++)
+          if (!(pid[i] in keep) && (parent[i] in keep)) { keep[pid[i]] = 1; more = 1 }
+      } while (more)
+      if (only == "no") print head
+      for (i = 2; i <= NR; i++)
+        if (pid[i] in keep) {
+          if (only == "yes") print pid[i]
+          else print row[i]
+        }
+    }' <<<"$rows"
+}
+
 # init_colors [auto|off] -- set green/red/dim/reset. All empty when off, when
 # NO_COLOR is set, or when stdout is not a TTY.
 #

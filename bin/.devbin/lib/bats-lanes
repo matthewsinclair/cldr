@@ -90,6 +90,15 @@
 # output to read it, passes it on whole, and lets that file alone exit 0; any
 # other failure, and any `not ok`, keeps its exit.
 #
+# A FILE OF THE PARALLEL LANE ENDS AT A TIME LIMIT WHERE DEVBIN_TEST_FILE_SECS
+# SETS ONE, in seconds, and the run fails (issue Icf3da76). A tag's run of
+# devbin's workflow hung in one file inside WSL until GitHub ended the job at
+# six hours, and its log named no test. At the limit, the recorder prints the
+# file and every process it started, ends them all, and records the file as
+# ended there, so the times block names it. With no setting, no file has a
+# limit, and the recorder runs each file as before. One lane has no limit, and
+# its run says so.
+#
 set -euo pipefail
 
 # lanes_progress <record> <test list> <progress file> -- the parallel lane's
@@ -133,6 +142,44 @@ lanes_lost_status() {
   want="$(LC_ALL=C awk -F '\t' -v f="$4" '$1 == f { n++ } END { print n + 0 }' "$3")" || return 1
   got="$(grep -c '^ok ' "$1")" || return 1
   [ "$want" -gt 0 ] && [ "$got" -eq "$want" ]
+}
+
+# lanes_file_limited <secs> <file> <kept> <command>... -- run <command>, the
+# recorder's file, its output held in <kept> as the recorder holds it, and end
+# it once it has run <secs> seconds: write to <kept>/limit that <file> met its
+# limit, with every process it started (process_tree), then end each of them
+# with KILL. Returns the command's exit, which is 137 for a file ended here.
+#
+# ONLY A RUN THAT SETS THE LIMIT RUNS A FILE THIS WAY. The file is a background
+# job of the recorder here, and bash starts such a job with INT and QUIT
+# ignored. With no limit, the recorder runs its file in the foreground.
+lanes_file_limited() {
+  local secs="$1" file="$2" kept="$3" pid rc=0
+  local pids=()
+  shift 3
+  "$@" >"$kept/out" 2>"$kept/err" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$secs" ]; then
+      # lib/helpers is sourced here only at the limit. shellcheck reads it at
+      # the runner's own source below: read here too, its array names would
+      # reach the recorder's variables.
+      # shellcheck source=/dev/null
+      . "${DEVBIN_LIB:?run me through bin/devbin}/helpers"
+      {
+        printf "lanes: %s has run %s s, the limit that DEVBIN_TEST_FILE_SECS sets, so it is ended here; its processes, from pid %s, the file's own:\n" "$file" "$secs" "$pid"
+        process_tree "$pid" || printf 'lanes: ps could not list them\n'
+      } >"$kept/limit" 2>&1
+      mapfile -t pids < <(process_tree --pids "$pid")
+      kill -KILL "$pid" ${pids[@]+"${pids[@]}"} 2>/dev/null || true
+      break
+    fi
+    sleep 1
+  done
+  # bash's own notice of a job that a signal ended, which names a line of
+  # this file, goes nowhere: the limit's line says what ended the file.
+  wait "$pid" 2>/dev/null || rc=$?
+  return "$rc"
 }
 
 # THE RECORDER'S TWO ROLES, taken before anything is sourced, since one runs
@@ -179,8 +226,8 @@ if [ -n "${_LANES_AS_PARALLEL:-}" ]; then
 fi
 if [ "${1:-}" = --lanes-record-file ]; then
   shift
-  rec="${_LANES_RECORD:-}" prog="${_LANES_PROGRESS:-}"
-  unset _LANES_RECORD _LANES_PROGRESS
+  rec="${_LANES_RECORD:-}" prog="${_LANES_PROGRESS:-}" secs="${_LANES_FILE_SECS:-}"
+  unset _LANES_RECORD _LANES_PROGRESS _LANES_FILE_SECS
   [ $# -ge 2 ] || exec "$@"
   file="${*: -2:1}"
   list="${*: -1}"
@@ -191,18 +238,27 @@ if [ "${1:-}" = --lanes-record-file ]; then
   # can read a failed file's results before it says what the file exited, and
   # a file whose only failure is a status bats lost (lanes_lost_status) is
   # recorded as lost and exits 0. With no record, or nowhere to hold it, the
-  # file runs as it is.
+  # file runs as it is. A file ended at its limit (lanes_file_limited) is said
+  # after its output, recorded as ended there, and never counted lost.
   rc=0 kept=""
   if [ -n "$rec" ] && kept="$(mktemp -d "${rec%/*}/file.XXXXXX")"; then
-    "$@" >"$kept/out" 2>"$kept/err" || rc=$?
+    if [ -n "$secs" ]; then
+      lanes_file_limited "$secs" "$file" "$kept" "$@" || rc=$?
+    else
+      "$@" >"$kept/out" 2>"$kept/err" || rc=$?
+    fi
     cat "$kept/out"
     cat "$kept/err" >&2
+    if [ -s "$kept/limit" ]; then
+      cat "$kept/limit" >&2
+      printf 'limit\t%s\t%s\n' "$file" "$secs" >>"$rec"
+    fi
   else
     kept=""
     "$@" || rc=$?
   fi
   [ -z "$rec" ] || printf 'end\t%s\t%s\t%s\n' "${EPOCHREALTIME//[!0-9]/}" "$file" "$rc" >>"$rec"
-  if [ "$rc" -ne 0 ] && [ -n "$kept" ] && lanes_lost_status "$kept/out" "$kept/err" "$list" "$file"; then
+  if [ "$rc" -ne 0 ] && [ -n "$kept" ] && [ ! -s "$kept/limit" ] && lanes_lost_status "$kept/out" "$kept/err" "$list" "$file"; then
     printf 'lost\t%s\t%s\n' "$file" "$rc" >>"$rec"
     rc=0
   fi
@@ -356,8 +412,9 @@ lanes_load() {
 # (bats names each file by an absolute path, read here as the shell and the
 # filesystem each spell <dir>),
 # and its exit when that was not 0, or that it never ended. A file the recorder
-# found had only lost a passed test's status says so beside its exit. Prints
-# nothing for a record that holds no file.
+# found had only lost a passed test's status says so beside its exit, and so
+# does a file ended at its time limit. Prints nothing for a record that holds
+# no file.
 lanes_times() {
   local logical physical
   logical_dir "$2" logical 2>/dev/null || logical="$2"
@@ -366,6 +423,7 @@ lanes_times() {
     $1 == "start" { start[$3] = $2 }
     $1 == "end" { end[$3] = $2; rc[$3] = $4 }
     $1 == "lost" { lost[$2] = 1 }
+    $1 == "limit" { limit[$2] = $3 }
     END {
       for (f in start) {
         name = f
@@ -374,7 +432,8 @@ lanes_times() {
         else if (index(name, d1) == 1) name = substr(name, length(d1) + 1)
         if (f in end) {
           note = ""
-          if (f in lost) note = " (exit " rc[f] ", bats lost the status of a test that passed: counted green)"
+          if (f in limit) note = " (exit " rc[f] ", ended at its limit of " limit[f] " s)"
+          else if (f in lost) note = " (exit " rc[f] ", bats lost the status of a test that passed: counted green)"
           else if (rc[f] != 0) note = " (exit " rc[f] ")"
           printf "%d\t%.1fs\t%s%s\n", end[f] - start[f], (end[f] - start[f]) / 1000000, name, note
         } else {
@@ -644,6 +703,15 @@ fi
 jobs="$(lanes_jobs "$cpus" "$setting")" ||
   die "$var is '$setting', and it must be a whole number of jobs, 1 or more, or all"
 
+# THE TIME LIMIT OF A FILE OF THE PARALLEL LANE (issue Icf3da76), in seconds,
+# where DEVBIN_TEST_FILE_SECS sets one, and none where it is unset. It is read
+# here once and handed to the recorder alone, so a bats that a test runs never
+# meets it.
+file_secs="${DEVBIN_TEST_FILE_SECS:-}"
+unset DEVBIN_TEST_FILE_SECS
+[ -z "$file_secs" ] || [[ "$file_secs" =~ ^[1-9][0-9]*$ ]] ||
+  die "DEVBIN_TEST_FILE_SECS is '$file_secs', and it must be a whole number of seconds, 1 or more"
+
 # THE SHARD (issue 0357). DEVBIN_TEST_SHARD=<i>/<n> runs only the i-th of n
 # shards of the suite's files, so n machines can run the suite between them:
 # CI runs one shard per job. lanes_dir_plan deals the files out, so the same
@@ -695,6 +763,7 @@ fi
 
 if [ -n "$why" ]; then
   printf 'lanes: one, serial, because %s: every test runs one at a time\n' "$why"
+  [ -z "$file_secs" ] || printf 'lanes: DEVBIN_TEST_FILE_SECS is %s, and one lane sets no time limit on a file\n' "$file_secs"
   [ "${#shard_say[@]}" -eq 0 ] || printf '%s\n' "${shard_say[@]}"
   exec bats "${targets[@]}"
 fi
@@ -702,6 +771,7 @@ fi
 [ -z "$lanes_suite_bash" ] || printf 'lanes: the runner under bash %s (%s), found at devbin'"'"'s floor; the suite under the PATH'"'"'s bash, %s\n' "$BASH_VERSION" "$BASH" "$lanes_suite_bash"
 printf 'lanes: two. First %s tests at a time under %s (%s CPUs here; %s sets the number), then the tests tagged serial, one at a time\n' \
   "$jobs" "$version" "$cpus" "$var"
+[ -z "$file_secs" ] || printf 'lanes: a file of the parallel lane that runs %s s is ended there, and fails the run (DEVBIN_TEST_FILE_SECS)\n' "$file_secs"
 [ "${#shard_say[@]}" -eq 0 ] || printf '%s\n' "${shard_say[@]}"
 load_start="$(lanes_load)"
 
@@ -729,6 +799,7 @@ self="$self_dir/$(basename "${BASH_SOURCE[0]}")"
   [ -z "${BATS_PARALLEL_BINARY_NAME+x}" ] || export _LANES_CALLER_PARALLEL="$BATS_PARALLEL_BINARY_NAME"
   export _LANES_AS_PARALLEL="$parallel_program" _LANES_RECORD="$scratch/record" BATS_PARALLEL_BINARY_NAME="$self" _LANES_BASH="$BASH"
   [ -z "$progress" ] || export _LANES_PROGRESS="$progress"
+  [ -z "$file_secs" ] || export _LANES_FILE_SECS="$file_secs"
   lane "$scratch/one" bats --jobs "$jobs" --filter-tags '!serial' "${targets[@]}"
 ) || rc_one=$?
 
@@ -793,6 +864,9 @@ lost="$(grep -c '^lost	' "$scratch/record")" || lost=0
   printf 'lanes: %s file(s) exited non-zero only because bats lost the status of a test that passed, when bash gave its process id to a later one; every test of each printed ok, so each is counted green (marked above)\n' "$lost"
 
 failed=""
+# A FILE ENDED AT ITS LIMIT FAILS THE RUN, whatever bats made of its end.
+limited="$(grep -c $'^limit\t' "$scratch/record")" || limited=0
+[ "$limited" -eq 0 ] || failed+="; $limited file(s) of the parallel lane ended at the limit that DEVBIN_TEST_FILE_SECS sets"
 [ "$rc_one" -eq 0 ] || failed+="; the parallel lane exited $rc_one"
 [ "$rc_two" -eq 0 ] || failed+="; the serial lane exited $rc_two"
 one="$(tap_ran "$scratch/one")"

@@ -85,14 +85,111 @@ builtin_fmt_swift() {
 # honoured by every caller rather than one. A project that wants prose unwrapped
 # sets `"proseWrap": "never"` there and gets it EVERYWHERE, which is the thing
 # the flag could never deliver.
+#
+# A GIVEN PATH THAT PRETTIER SKIPS FAILS fmt md, AND WHAT IT LISTED IS
+# FORMATTED (issue Ifd82a4d). prettier skips a file that a .gitignore or a
+# .prettierignore names, says nothing of it, and exits 0, so a path given that
+# it never formatted read green. prettier lists each file that it processes,
+# changed or not, so once it has run, each path given is read against that
+# list: a file that the list does not name, and a folder in which it names no
+# file, is named and fails the run. A file skipped in a folder where others
+# were processed is the project's own ignore, as it is in the bare sweep, which
+# is not read against the list. It is fmt swift's rule (issue 0139): a verb
+# that acts may act on what it found, where its twin in check is a gate and
+# refuses.
 builtin_fmt_md() {
   _fmt_skip_without npx "install Node.js" || return 0
   if [ $# -eq 0 ]; then
     warn "root Markdown only -- intent/ and docs/ are NOT swept: prettier strips table column alignment"
     warn "pass explicit paths to format a file there deliberately"
-    set -- ./*.md
+    _fmt_md_prettier ./*.md
+    return
   fi
+  local out rc=0
+  out="$(_fmt_md_prettier "$@")" || rc=$?
+  [ -z "$out" ] || printf '%s\n' "$out"
+  if ! _fmt_md_unlisted "$out" "$@"; then
+    [ "$rc" -ne 0 ] || rc=1
+  fi
+  return "$rc"
+}
+
+# _fmt_md_prettier <arg>... -- run prettier's --write over each <arg>. It is
+# the one place that says how fmt md runs prettier: the bare sweep and the run
+# over given paths both call it.
+_fmt_md_prettier() {
   npx --yes prettier --write "$@"
+}
+
+# _fmt_md_listed <out-var> <text> -- <out-var>, an array, set to each file that
+# prettier's --write output <text> lists: the text of a line before its last
+# " <n>ms", once colour codes and each " (<word>)" at its end are gone.
+# prettier 2 and 3 print `<path> <n>ms` for each file that they process, and
+# prettier 3 adds ` (unchanged)` for a file that it did not change. FORCE_COLOR
+# puts colour codes round the name of an unchanged file, in a pipe too. Pure.
+_fmt_md_listed() {
+  local -n _fml_out="$1"
+  local _fml_text
+  _fml_out=()
+  _fml_text="$(printf '%s\n' "$2" | strip_ansi |
+    log_awk '{ while (sub(/ \([a-z]+\)$/, "")) { } }
+      match($0, / [0-9]+ms$/) && RSTART > 1 { print substr($0, 1, RSTART - 1) }')" || return
+  [ -z "$_fml_text" ] || mapfile -t _fml_out <<<"$_fml_text"
+}
+
+# _fmt_md_unlisted <text> <arg>... -- name each path in <arg>..., the words
+# given to prettier, that prettier did not process by its output <text>, and 1
+# when there is one: a file that no listed path names (-ef), and a folder in
+# which no listed file lies (path_at_or_below, each listed file resolved by
+# real_path). A word that starts with -, and the word after an option that
+# takes a path, are prettier's own, up to a --. A word that names no file or
+# folder, as a pattern that prettier expands does, fails the run only when
+# prettier listed no file at all, and only then does the run print a closing
+# line that says so. A run that named a path has said why it fails.
+_fmt_md_unlisted() {
+  local -a _fmu_listed
+  local _fmu_w _fmu_f _fmu_at _fmu_skip=0 _fmu_opts=1 _fmu_words=0 _fmu_rc=0
+  _fmt_md_listed _fmu_listed "$1" || return
+  shift
+  for _fmu_w in "$@"; do
+    if [ "$_fmu_skip" = 1 ]; then
+      _fmu_skip=0
+      continue
+    fi
+    if [ "$_fmu_opts" = 1 ]; then
+      case "$_fmu_w" in
+        --)
+          _fmu_opts=0
+          continue
+          ;;
+        --config | --ignore-path | --plugin | --plugin-search-dir | --cache-location)
+          _fmu_skip=1
+          continue
+          ;;
+        -*) continue ;;
+      esac
+    fi
+    _fmu_words=$((_fmu_words + 1))
+    if [ -d "$_fmu_w" ]; then
+      for _fmu_f in "${_fmu_listed[@]}"; do
+        real_path "$_fmu_f" _fmu_at
+        path_at_or_below "$_fmu_at" "$_fmu_w" && continue 2
+      done
+      warn "prettier processed no file in $_fmu_w: a .gitignore or a .prettierignore can name its files"
+      _fmu_rc=1
+    elif [ -e "$_fmu_w" ]; then
+      for _fmu_f in "${_fmu_listed[@]}"; do
+        [ "$_fmu_f" -ef "$_fmu_w" ] && continue 2
+      done
+      warn "prettier did not process $_fmu_w: a .gitignore or a .prettierignore can name it"
+      _fmu_rc=1
+    fi
+  done
+  if [ "$_fmu_rc" -eq 0 ] && [ "$_fmu_words" -gt 0 ] && [ "${#_fmu_listed[@]}" -eq 0 ]; then
+    warn "prettier listed no file that it processed, so fmt md cannot say that it formatted a path that it was given"
+    _fmu_rc=1
+  fi
+  return "$_fmu_rc"
 }
 
 run_builtin_gate fmt "$@"
